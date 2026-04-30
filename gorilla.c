@@ -1,0 +1,433 @@
+/*
+ * Copyright (c) 2006-Present, Redis Ltd.
+ * All rights reserved.
+ *
+ * Licensed under your choice of (a) the Redis Source Available License 2.0
+ * (RSALv2); or (b) the Server Side Public License v1 (SSPLv1); or (c) the
+ * GNU Affero General Public License v3 (AGPLv3).
+ */
+/*
+******************************************************************************
+*
+* Compression algorithm based on a paper by Facebook, Inc.
+* "Gorilla: A Fast, Scalable, In-Memory Time Series Database"
+* Section 4.1 "Time series compression"
+* Link: https://www.vldb.org/pvldb/vol8/p1816-teller.pdf
+*
+* Implementation by Ariel Shtul
+*
+******************************************************************************
+*
+* DoubleDelta compression algorithm is a combinattion of two separete
+* algorithms :
+* * Compression of Delta of Deltas between integers
+* * Compression of doubles.
+*
+******************************************************************************
+* Compression of Delta of Deltas (DoubleDelta) between integers
+*
+* The DoubleDelta value is calculated using the stored values of the previous
+* value and the previous delta.
+*
+* Writing:
+* If DoubleDelta equal 0, one bit is set to 0 and we are done.
+* Else, the are preset buckets of size 7, 10, 13 and 16 bits. We test for the
+* minimal bucket which can hold DoubleDelta. Since DoubleDelta can be negative,
+* the ranges are [-2^(size - 1), 2^(size - 1) - 1]. For each `size` of bucket
+* we set one bit to 1 and an additional bit to 0. We will then use the next 13
+* bits to store the value. If DoubleDelta does not fit in any of the buckets,
+* we will set five bits to 1 and use the following 64 bits.
+* Example, 999 fits at the bucket-size of 13 and therefore we will use four
+* bits and set them to `0111`. Then set the following 13 bits to
+* `0001111100111`. Setting total of 17 bits to '00011111001110111'.
+*
+* Reading:
+* The reverse process, if the first bit is set to 0, the double delta is 0 and
+* we return lastValue + lastDelta.
+* Else, we count consecutive bits set to 1 up to 5 and will use the appropriate
+* `size` of bucket to read the value (7, 10, 13, 16, 64). For example,
+* `00011111001110111` has three consecutive bits set to 1 and therefore the
+* bucket-size is 13. The next 13 bits are decoded into DoubleDelta. The
+* function returns DoubleDelta + lastDelta + lastValue.
+************************************************************************************
+*           final          *       binary       *  bits *      range     * example *
+************************************************************************************
+*                        0 *                  0 *       *                *       0 *
+*                000010101 *            0000101 *    01 *       [-64,63] *       5 *
+*            1111100111011 *         1111100111 *   011 *     [-512,511] *    -487 *
+*        11000010001000111 *      1100001000100 *  0111 *   [-4096,4095] *   -1980 *
+*    000101100110110001111 *   0001011001101100 * 01111 * [-32768,32767] *    5740 *
+* 0x00000000000186A0 11111 * 0x00000000000186A0 * 11111 *  [Min64,Max64] *  100000 *
+************************************************************************************
+* Compression of (XOR of) doubles
+*
+* Writing:
+* A XOR value is calculated using last double value.
+* If XOR equal 0, one bit is set to 0 and we are done.
+* Else, we calculate the number of leading and trailing 0s (MASK).
+* For optimization, if using the last value's MASK will overall save storage
+* space. If it does, one bit is set to 0 else, one bit is set to 1, the next 5
+* bits hold the number of leading 0's and the following 6 bits hold the number
+* of trailing 0s.
+* At last, XOR is shifted to the right(>>) by `leading` bit and is store in
+* (64 - leading - trailing) bits.
+*
+* Reading:
+* The reverse process, if the first bit is set to 0, lastValue is returned.
+* Else, if the following bit is set to 0, last `leading` and `trailing` are
+* read, otherwise, the 5 then 6 bits are read for `leading` and `trailing`
+* respectively.
+* Next, (64 - `leading` - `trailing`) bits are read and shifted left (<<) by
+* `leading` and the function returns this number^prevresult (XOR) and returned.
+*
+*********************************************************************************
+*      final               *   binary           * t  * l  * p * 0 * value * prev*
+*********************************************************************************
+*                        0 *                    *    *    *   * 0 *   2.2 * 2.2 *
+* (using prev params)  101 *                  1 *    *    * 0 * 1 *     2 *   3 *
+*        1 110011 01100 11 *                  1 * 51 * 12 * 1 * 1 *     2 *   3 *
+*    0x0024b33333333333 01 * 0x0024b33333333333 *    *    * 0 * 1 *  18.7 * 5.5 *
+* 0x0024b33333333333 01011 * 0x0024b33333333333 *  0 * 10 * 1 * 1 *  18.7 * 5.5 *
+*********************************************************************************
+* t=trailing, l=leading, p=use of previous params, 0=xor equal zero
+*/
+
+#include "gorilla.h"
+#include <assert.h>
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define BIN_NUM_VALUES 64
+#define BINW BIN_NUM_VALUES
+
+#define DOUBLE_LEADING 5
+#define DOUBLE_BLOCK_SIZE 6
+#define DOUBLE_BLOCK_ADJUST 1
+
+#define CHECKSPACE(chunk, x)                                                                       \
+    if (!isSpaceAvailable((chunk), (x)))                                                           \
+        return CR_ERR;
+
+#define LeadingZeros64(x) ((x) == 0 ? 64 : (uint64_t)__builtin_clzll(x))
+#define TrailingZeros64(x) ((x) == 0 ? 64 : (uint64_t)__builtin_ctzll(x))
+
+#if defined(__GNUC__) || defined(__clang__)
+#define likely(x) __builtin_expect((x), 1)
+#define unlikely(x) __builtin_expect((x), 0)
+#else
+#define likely(x) (x)
+#define unlikely(x) (x)
+#endif
+
+#ifndef min
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#endif
+
+typedef uint64_t binary_t;
+typedef uint64_t globalbit_t;
+typedef uint8_t localbit_t;
+
+// Define compression steps for integer compression
+#define CMPR_L1 5
+#define CMPR_L2 8
+#define CMPR_L3 11
+#define CMPR_L4 15
+#define CMPR_L5 32
+
+static uint64_t bittt[] = {
+    1ULL << 0,  1ULL << 1,  1ULL << 2,  1ULL << 3,  1ULL << 4,  1ULL << 5,  1ULL << 6,  1ULL << 7,
+    1ULL << 8,  1ULL << 9,  1ULL << 10, 1ULL << 11, 1ULL << 12, 1ULL << 13, 1ULL << 14, 1ULL << 15,
+    1ULL << 16, 1ULL << 17, 1ULL << 18, 1ULL << 19, 1ULL << 20, 1ULL << 21, 1ULL << 22, 1ULL << 23,
+    1ULL << 24, 1ULL << 25, 1ULL << 26, 1ULL << 27, 1ULL << 28, 1ULL << 29, 1ULL << 30, 1ULL << 31,
+    1ULL << 32, 1ULL << 33, 1ULL << 34, 1ULL << 35, 1ULL << 36, 1ULL << 37, 1ULL << 38, 1ULL << 39,
+    1ULL << 40, 1ULL << 41, 1ULL << 42, 1ULL << 43, 1ULL << 44, 1ULL << 45, 1ULL << 46, 1ULL << 47,
+    1ULL << 48, 1ULL << 49, 1ULL << 50, 1ULL << 51, 1ULL << 52, 1ULL << 53, 1ULL << 54, 1ULL << 55,
+    1ULL << 56, 1ULL << 57, 1ULL << 58, 1ULL << 59, 1ULL << 60, 1ULL << 61, 1ULL << 62, 1ULL << 63
+};
+
+static uint64_t bitmask[] = {
+    (1ULL << 0) - 1,  (1ULL << 1) - 1,  (1ULL << 2) - 1,  (1ULL << 3) - 1,  (1ULL << 4) - 1,
+    (1ULL << 5) - 1,  (1ULL << 6) - 1,  (1ULL << 7) - 1,  (1ULL << 8) - 1,  (1ULL << 9) - 1,
+    (1ULL << 10) - 1, (1ULL << 11) - 1, (1ULL << 12) - 1, (1ULL << 13) - 1, (1ULL << 14) - 1,
+    (1ULL << 15) - 1, (1ULL << 16) - 1, (1ULL << 17) - 1, (1ULL << 18) - 1, (1ULL << 19) - 1,
+    (1ULL << 20) - 1, (1ULL << 21) - 1, (1ULL << 22) - 1, (1ULL << 23) - 1, (1ULL << 24) - 1,
+    (1ULL << 25) - 1, (1ULL << 26) - 1, (1ULL << 27) - 1, (1ULL << 28) - 1, (1ULL << 29) - 1,
+    (1ULL << 30) - 1, (1ULL << 31) - 1, (1ULL << 32) - 1, (1ULL << 33) - 1, (1ULL << 34) - 1,
+    (1ULL << 35) - 1, (1ULL << 36) - 1, (1ULL << 37) - 1, (1ULL << 38) - 1, (1ULL << 39) - 1,
+    (1ULL << 40) - 1, (1ULL << 41) - 1, (1ULL << 42) - 1, (1ULL << 43) - 1, (1ULL << 44) - 1,
+    (1ULL << 45) - 1, (1ULL << 46) - 1, (1ULL << 47) - 1, (1ULL << 48) - 1, (1ULL << 49) - 1,
+    (1ULL << 50) - 1, (1ULL << 51) - 1, (1ULL << 52) - 1, (1ULL << 53) - 1, (1ULL << 54) - 1,
+    (1ULL << 55) - 1, (1ULL << 56) - 1, (1ULL << 57) - 1, (1ULL << 58) - 1, (1ULL << 59) - 1,
+    (1ULL << 60) - 1, (1ULL << 61) - 1, (1ULL << 62) - 1, (1ULL << 63) - 1, (0ULL - 1)
+};
+
+static inline uint64_t BIT(uint64_t bit) { return bittt[bit]; }
+static inline uint64_t LSB(uint64_t x, uint64_t bits) { return x & bitmask[bits]; }
+
+static inline binary_t int2bin(int64_t x, uint8_t l) { return LSB((uint64_t)x, l); }
+
+static int64_t bin2int(binary_t bin, uint8_t l) {
+    if (!(bin & BIT(l - 1))) return (int64_t)bin;
+    return (int64_t)bin - (int64_t)BIT(l);
+}
+
+static inline int64_t Bin_MaxVal(uint8_t nbits) { return (int64_t)(BIT(nbits - 1) - 1); }
+static inline int64_t Bin_MinVal(uint8_t nbits) { return -(int64_t)BIT(nbits - 1); }
+static inline bool Bin_InRange(int64_t x, uint8_t nbits) { return x >= Bin_MinVal(nbits) && x <= Bin_MaxVal(nbits); }
+static inline uint8_t localbit(const globalbit_t bit) { return (uint8_t)(bit % BINW); }
+static inline bool Bins_bitoff(const uint64_t *bins, globalbit_t bit) { return !(bins[bit / BINW] & BIT(localbit(bit))); }
+
+static inline void appendBits(binary_t *bins, globalbit_t *bit, binary_t data, uint8_t dataLen) {
+    binary_t *bin_it = &bins[(*bit) >> 6];
+    localbit_t lbit = localbit(*bit);
+    localbit_t available = (localbit_t)(BINW - lbit);
+    if (available >= dataLen) {
+        *bin_it |= LSB(data, dataLen) << lbit;
+    } else {
+        *bin_it |= (data << lbit);
+        *(++bin_it) |= LSB(data >> available, (uint64_t)(dataLen - available));
+    }
+    *bit += dataLen;
+}
+
+static inline binary_t readBits(const binary_t *bins, globalbit_t start_pos, const uint8_t dataLen) {
+    const localbit_t lbit = localbit(start_pos);
+    const localbit_t available = (localbit_t)(BINW - lbit);
+    if (available >= dataLen) {
+        return LSB(bins[start_pos / BINW] >> lbit, dataLen);
+    } else {
+        binary_t bin = LSB(bins[start_pos / BINW] >> lbit, available);
+        bin |= LSB(bins[(start_pos / BINW) + 1], (uint64_t)(dataLen - available)) << available;
+        return bin;
+    }
+}
+
+static inline bool isSpaceAvailable(CompressedChunk *chunk, uint8_t size) {
+    uint64_t available = (chunk->size * 8) - chunk->idx;
+    return size <= available;
+}
+
+static ChunkResult appendInteger(CompressedChunk *chunk, timestamp_t timestamp) {
+    timestamp_t curDelta = timestamp - chunk->prevTimestamp;
+    int64_t doubleDelta = (int64_t)curDelta - chunk->prevTimestampDelta;
+    binary_t *bins = chunk->data;
+    globalbit_t *bit = &chunk->idx;
+
+    if (doubleDelta == 0) {
+        CHECKSPACE(chunk, 1 + 1);
+        appendBits(bins, bit, 0x00, 1);
+    } else if (Bin_InRange(doubleDelta, CMPR_L1)) {
+        CHECKSPACE(chunk, 2 + CMPR_L1 + 1);
+        appendBits(bins, bit, 0x01, 2);
+        appendBits(bins, bit, int2bin(doubleDelta, CMPR_L1), CMPR_L1);
+    } else if (Bin_InRange(doubleDelta, CMPR_L2)) {
+        CHECKSPACE(chunk, 3 + CMPR_L2 + 1);
+        appendBits(bins, bit, 0x03, 3);
+        appendBits(bins, bit, int2bin(doubleDelta, CMPR_L2), CMPR_L2);
+    } else if (Bin_InRange(doubleDelta, CMPR_L3)) {
+        CHECKSPACE(chunk, 4 + CMPR_L3 + 1);
+        appendBits(bins, bit, 0x07, 4);
+        appendBits(bins, bit, int2bin(doubleDelta, CMPR_L3), CMPR_L3);
+    } else if (Bin_InRange(doubleDelta, CMPR_L4)) {
+        CHECKSPACE(chunk, 5 + CMPR_L4 + 1);
+        appendBits(bins, bit, 0x0f, 5);
+        appendBits(bins, bit, int2bin(doubleDelta, CMPR_L4), CMPR_L4);
+    } else if (Bin_InRange(doubleDelta, CMPR_L5)) {
+        CHECKSPACE(chunk, 6 + CMPR_L5 + 1);
+        appendBits(bins, bit, 0x1f, 6);
+        appendBits(bins, bit, int2bin(doubleDelta, CMPR_L5), CMPR_L5);
+    } else {
+        CHECKSPACE(chunk, 6 + 64 + 1);
+        appendBits(bins, bit, 0x3f, 6);
+        appendBits(bins, bit, (uint64_t)doubleDelta, 64);
+    }
+    chunk->prevTimestampDelta = (int64_t)curDelta;
+    chunk->prevTimestamp = timestamp;
+    return CR_OK;
+}
+
+static ChunkResult appendFloat(CompressedChunk *chunk, double value) {
+    union64bits val; val.d = value;
+    uint64_t xorWithPrevious = val.u ^ chunk->prevValue.u;
+    binary_t *bins = chunk->data;
+    globalbit_t *bit = &chunk->idx;
+    if (xorWithPrevious == 0) {
+        appendBits(bins, bit, 0, 1);
+        return CR_OK;
+    }
+    appendBits(bins, bit, 1, 1);
+    uint64_t leading = LeadingZeros64(xorWithPrevious);
+    uint64_t trailing = TrailingZeros64(xorWithPrevious);
+    if (leading > 31) leading = 31;
+    localbit_t blockSize = (localbit_t)(BINW - leading - trailing);
+    uint32_t expectedSize = (uint32_t)(DOUBLE_LEADING + DOUBLE_BLOCK_SIZE + blockSize);
+    localbit_t prevBlockInfoSize = (localbit_t)(BINW - chunk->prevLeading - chunk->prevTrailing);
+    if (leading >= chunk->prevLeading && trailing >= chunk->prevTrailing && expectedSize > (uint32_t)prevBlockInfoSize) {
+        CHECKSPACE(chunk, (uint8_t)(prevBlockInfoSize + 1));
+        appendBits(bins, bit, 0, 1);
+        appendBits(bins, bit, xorWithPrevious >> chunk->prevTrailing, prevBlockInfoSize);
+    } else {
+        CHECKSPACE(chunk, (uint8_t)(expectedSize + 1));
+        appendBits(bins, bit, 1, 1);
+        appendBits(bins, bit, (binary_t)leading, DOUBLE_LEADING);
+        appendBits(bins, bit, (binary_t)(blockSize - DOUBLE_BLOCK_ADJUST), DOUBLE_BLOCK_SIZE);
+        appendBits(bins, bit, xorWithPrevious >> trailing, blockSize);
+        chunk->prevLeading = (uint8_t)leading;
+        chunk->prevTrailing = (uint8_t)trailing;
+    }
+    chunk->prevValue.d = value;
+    return CR_OK;
+}
+
+static void zero_bits(uint64_t *data, size_t data_size, globalbit_t start, globalbit_t end) {
+    if (start == end) return;
+    binary_t *first_bin = &data[start >> 6];
+    size_t end_bit = min(end, (data_size * 8) - 1);
+    binary_t *last_bin = &data[end_bit >> 6];
+    *first_bin &= bitmask[localbit(start)];
+    binary_t *bin = first_bin + 1;
+    while (bin <= last_bin) { *bin = 0; bin++; }
+}
+
+ChunkResult Compressed_Append(CompressedChunk *chunk, timestamp_t timestamp, double value) {
+    // Disable NaN canonicalization for bit-perfect reproduction of arbitrary noise
+    /* if (isnan(value)) { union64bits canonical_nan; canonical_nan.u = CANONICAL_NAN_BITS; value = canonical_nan.d; } */
+    if (chunk->count == 0) {
+        chunk->baseValue.d = chunk->prevValue.d = value;
+        chunk->baseTimestamp = chunk->prevTimestamp = timestamp;
+        chunk->prevTimestampDelta = 0;
+    } else {
+        uint64_t idx = chunk->idx;
+        uint64_t prevTimestamp = chunk->prevTimestamp;
+        int64_t prevTimestampDelta = chunk->prevTimestampDelta;
+        if (appendInteger(chunk, timestamp) != CR_OK || appendFloat(chunk, value) != CR_OK) {
+            zero_bits(chunk->data, chunk->size, idx, chunk->idx);
+            chunk->idx = idx;
+            chunk->prevTimestamp = prevTimestamp;
+            chunk->prevTimestampDelta = prevTimestampDelta;
+            return CR_ERR;
+        }
+    }
+    chunk->count++;
+    return CR_OK;
+}
+
+static inline uint64_t readInteger(Compressed_Iterator *iter, const uint64_t *bins) {
+    if (Bins_bitoff(bins, iter->idx++)) {
+        iter->prevDelta += bin2int(readBits(bins, iter->idx, CMPR_L1), CMPR_L1);
+        iter->idx += CMPR_L1;
+    } else if (Bins_bitoff(bins, iter->idx++)) {
+        iter->prevDelta += bin2int(readBits(bins, iter->idx, CMPR_L2), CMPR_L2);
+        iter->idx += CMPR_L2;
+    } else if (Bins_bitoff(bins, iter->idx++)) {
+        iter->prevDelta += bin2int(readBits(bins, iter->idx, CMPR_L3), CMPR_L3);
+        iter->idx += CMPR_L3;
+    } else if (Bins_bitoff(bins, iter->idx++)) {
+        iter->prevDelta += bin2int(readBits(bins, iter->idx, CMPR_L4), CMPR_L4);
+        iter->idx += CMPR_L4;
+    } else if (Bins_bitoff(bins, iter->idx++)) {
+        iter->prevDelta += bin2int(readBits(bins, iter->idx, CMPR_L5), CMPR_L5);
+        iter->idx += CMPR_L5;
+    } else {
+        iter->prevDelta += (int64_t)readBits(bins, iter->idx, 64);
+        iter->idx += 64;
+    }
+    return (uint64_t)iter->prevDelta;
+}
+
+static inline double readFloat(Compressed_Iterator *iter, const uint64_t *data) {
+    binary_t xorValue;
+    if (Bins_bitoff(data, iter->idx++)) {
+        xorValue = readBits(data, iter->idx, iter->blocksize);
+        iter->idx += iter->blocksize;
+        xorValue <<= iter->trailing;
+    } else {
+        iter->leading = (uint8_t)readBits(data, iter->idx, DOUBLE_LEADING);
+        iter->idx += DOUBLE_LEADING;
+        iter->blocksize = (uint8_t)readBits(data, iter->idx, DOUBLE_BLOCK_SIZE) + DOUBLE_BLOCK_ADJUST;
+        iter->idx += DOUBLE_BLOCK_SIZE;
+        iter->trailing = (uint8_t)(BINW - iter->leading - iter->blocksize);
+        xorValue = readBits(data, iter->idx, iter->blocksize) << iter->trailing;
+        iter->idx += iter->blocksize;
+    }
+    union64bits rv; rv.u = xorValue ^ iter->prevValue.u;
+    return iter->prevValue.d = rv.d;
+}
+
+ChunkResult Compressed_ChunkIteratorGetNext(void *abstractIter, Sample *sample) {
+    Compressed_Iterator *iter = (Compressed_Iterator *)abstractIter;
+    if (unlikely(iter->count >= iter->chunk->count)) return CR_END;
+    if (unlikely(iter->count == 0)) {
+        sample->timestamp = iter->chunk->baseTimestamp;
+        sample->value = iter->chunk->baseValue.d;
+        iter->prevTS = sample->timestamp;
+        iter->prevValue.d = sample->value;
+        iter->count++;
+        return CR_OK;
+    }
+    const uint64_t *bins = iter->chunk->data;
+    sample->timestamp = iter->prevTS += Bins_bitoff(bins, iter->idx++) ? (uint64_t)iter->prevDelta : readInteger(iter, bins);
+    sample->value = Bins_bitoff(bins, iter->idx++) ? iter->prevValue.d : readFloat(iter, bins);
+    iter->count++;
+    return CR_OK;
+}
+
+/* Store base info at the beginning of the buffer for gorilla_enc/dec compatibility */
+typedef struct {
+    uint64_t count;
+    uint64_t baseTimestamp;
+    double baseValue;
+} GorillaHeader;
+
+size_t gorilla_enc(const double* src, size_t n, uint8_t* out, size_t cap) {
+    if (n == 0) return 0;
+    if (cap < sizeof(GorillaHeader)) return 0;
+    
+    GorillaHeader *hdr = (GorillaHeader*)out;
+    hdr->count = n;
+    
+    CompressedChunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.size = cap - sizeof(GorillaHeader);
+    chunk.data = (uint64_t*)(out + sizeof(GorillaHeader));
+    memset(chunk.data, 0, chunk.size);
+    
+    for (size_t i = 0; i < n; i++) {
+        if (Compressed_Append(&chunk, (timestamp_t)i, src[i]) != CR_OK) return 0;
+    }
+    
+    hdr->baseTimestamp = chunk.baseTimestamp;
+    hdr->baseValue = chunk.baseValue.d;
+    
+    return sizeof(GorillaHeader) + (chunk.idx + 7) / 8; 
+}
+
+size_t gorilla_dec(const uint8_t* in, size_t in_bytes, double* dst, size_t dst_n) {
+    if (in_bytes < sizeof(GorillaHeader)) return 0;
+    const GorillaHeader *hdr = (const GorillaHeader*)in;
+    if (hdr->count != dst_n) return 0;
+    
+    CompressedChunk chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    chunk.count = hdr->count;
+    chunk.baseTimestamp = hdr->baseTimestamp;
+    chunk.baseValue.d = hdr->baseValue;
+    chunk.data = (uint64_t*)(in + sizeof(GorillaHeader));
+    chunk.size = in_bytes - sizeof(GorillaHeader);
+    
+    Compressed_Iterator iter;
+    memset(&iter, 0, sizeof(iter));
+    iter.chunk = &chunk;
+    // Initial block params for the first compressed sample
+    iter.blocksize = 64;
+    iter.leading = 0;
+    iter.trailing = 0;
+    
+    for (size_t i = 0; i < dst_n; i++) {
+        Sample s;
+        if (Compressed_ChunkIteratorGetNext(&iter, &s) != CR_OK) return i;
+        dst[i] = s.value;
+    }
+    return dst_n;
+}
